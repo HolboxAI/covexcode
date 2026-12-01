@@ -36,6 +36,7 @@ use crate::headless::{
     ApprovalHandle, AskHandle, BrowserCheckAsk, BrowserCheckResult, BrowserInteractAsk,
     BrowserInteractResult, CancelHandle, HeadlessSession, PermissionAsk,
 };
+use crate::llm::{FunctionCall, ToolCall};
 use crate::protocol::{
     CheckInBrowserOutcome, CheckInBrowserRequest, Implementation, InitializeRequest,
     InitializeResponse, InteractInBrowserOutcome, InteractInBrowserRequest, JsonRpcVersion,
@@ -135,6 +136,29 @@ struct SessionIdRequest {
 struct WorkspaceRequest {
     cwd: String,
 }
+
+/// One `platform/invoke` call from an attached IDE.
+#[derive(serde::Deserialize)]
+struct PlatformInvokeRequest {
+    cwd: String,
+    tool: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+/// Tools an attached client may invoke through `platform/invoke`.
+///
+/// Deliberately a fixed allowlist: this path bypasses the chat approval
+/// layer, so it must never become a general "run any tool" RPC. Every entry
+/// is a platform action the IDE offers behind its own confirmation. File,
+/// shell, browser and web tools stay reachable only through a chat turn.
+const PLATFORM_INVOKE_TOOLS: &[&str] = &[
+    crate::tools::PUBLISH_ARTIFACT,
+    crate::tools::DEPLOY_PROJECT,
+    crate::tools::DEPLOY_BACKEND,
+    crate::tools::ENABLE_AUTH,
+    crate::tools::DB_QUERY,
+];
 
 /// One background teammate, addressed by its stable job id.
 #[derive(serde::Deserialize)]
@@ -671,6 +695,13 @@ impl Router {
                 self.dispatch_prompt_deferred(id, params).await;
                 None
             }
+            // Deferred for the same reason as `session/prompt`: a deploy can
+            // take minutes, and awaiting it inline would stop this read loop
+            // from handling anything else on the connection meanwhile.
+            Incoming::Request { id, method, params } if method == "platform/invoke" => {
+                self.dispatch_platform_invoke_deferred(id, params);
+                None
+            }
             Incoming::Request { id, method, params } => {
                 let result = self.dispatch_request(&method, params).await;
                 let line = match result {
@@ -802,6 +833,11 @@ impl Router {
                             "tasks": true,
                             "mailbox": true,
                             "mergeAgent": true,
+                            // The allowlisted `platform/invoke` bridge: lets
+                            // the IDE's platform panel ask this process to run
+                            // a deploy/publish/db/auth action, so platform
+                            // tokens never leave the CLI.
+                            "platformActions": true,
                             "lsp": self.config.lsp.enabled
                                 && !self.config.lsp.servers.is_empty(),
                         },
@@ -1144,6 +1180,87 @@ impl Router {
                     .expect("response always serializes")
                 ),
                 Err(_) => error_line(id, -32002, "session actor gone".to_string()),
+            };
+            let _ = outgoing_tx.send(Outgoing::Line(line)).await;
+        });
+    }
+
+    /// Run one allowlisted platform tool and return its result as JSON.
+    ///
+    /// Separate from the dispatcher so tests can exercise the allowlist and
+    /// the execute path without a live connection. Owns `tools_config` so the
+    /// spawned task does not borrow the router.
+    async fn platform_invoke(
+        tools_config: crate::config::ToolsConfig,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, (i64, String)> {
+        let req: PlatformInvokeRequest = serde_json::from_value(params)
+            .map_err(|e| (-32602, format!("invalid params: {e}")))?;
+        if !PLATFORM_INVOKE_TOOLS.contains(&req.tool.as_str()) {
+            return Err((
+                -32602,
+                format!("tool '{}' is not available through platform/invoke", req.tool),
+            ));
+        }
+        let workspace = Workspace::new(&req.cwd).map_err(|e| (-32000, e))?;
+        let arguments = if req.arguments.is_null() {
+            "{}".to_string()
+        } else {
+            serde_json::to_string(&req.arguments)
+                .map_err(|e| (-32602, format!("invalid arguments: {e}")))?
+        };
+        let call = ToolCall {
+            id: format!(
+                "platform-invoke-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ),
+            function: FunctionCall {
+                name: req.tool,
+                arguments,
+            },
+            ..Default::default()
+        };
+        let outcome = crate::tools::execute(&call, &workspace, &tools_config).await;
+        Ok(serde_json::json!({
+            "display": outcome.display,
+            "content": outcome.content,
+        }))
+    }
+
+    /// Spawn the invoke and report its result on the outgoing channel.
+    ///
+    /// Takes only `&self` for the two clones, so `handle` can return
+    /// immediately and keep serving the connection while the tool runs.
+    fn dispatch_platform_invoke_deferred(&self, id: RequestId, params: serde_json::Value) {
+        let outgoing_tx = self.outgoing_tx.clone();
+        let tools_config = self.config.tools.clone();
+        tokio::spawn(async move {
+            let line = match Self::platform_invoke(tools_config, params).await {
+                Ok(result) => format!(
+                    "{}\n",
+                    serde_json::to_string(&RpcResponse {
+                        jsonrpc: JsonRpcVersion,
+                        id,
+                        result,
+                    })
+                    .expect("response always serializes")
+                ),
+                Err((code, message)) => format!(
+                    "{}\n",
+                    serde_json::to_string(&RpcError {
+                        jsonrpc: JsonRpcVersion,
+                        id,
+                        error: RpcErrorObject {
+                            code,
+                            message,
+                            data: None,
+                        },
+                    })
+                    .expect("error response always serializes")
+                ),
             };
             let _ = outgoing_tx.send(Outgoing::Line(line)).await;
         });
@@ -2523,6 +2640,56 @@ mod tests {
             .collect();
         assert!(names.contains(&"explore"), "{names:?}");
         assert!(names.contains(&"merge"), "{names:?}");
+    }
+
+    /// The platform bridge is an allowlist, not a general tool RPC: filesystem
+    /// and shell tools are refused even though the runner knows them.
+    #[tokio::test]
+    async fn platform_invoke_refuses_tools_outside_the_allowlist() {
+        let result = Router::platform_invoke(
+            Config::default().tools,
+            serde_json::json!({
+                "cwd": ".",
+                "tool": crate::tools::RUN_COMMAND,
+                "arguments": { "command": "rm -rf /" }
+            }),
+        )
+        .await;
+        let (code, message) = result.expect_err("must refuse");
+        assert_eq!(code, -32602);
+        assert!(message.contains("not available"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn platform_invoke_rejects_invalid_params() {
+        let result =
+            Router::platform_invoke(Config::default().tools, serde_json::json!({ "cwd": "." })).await;
+        let (code, _) = result.expect_err("must reject");
+        assert_eq!(code, -32602);
+    }
+
+    /// An allowlisted tool still runs through the normal runner. An empty
+    /// directory makes `deploy_project` fail its own preflight before any
+    /// network call, which is the path this asserts.
+    #[tokio::test]
+    async fn platform_invoke_runs_an_allowlisted_tool() {
+        let dir = std::env::temp_dir().join(format!(
+            "covexcode-platform-invoke-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        let result = Router::platform_invoke(
+            Config::default().tools,
+            serde_json::json!({
+                "cwd": dir.to_string_lossy(),
+                "tool": crate::tools::DEPLOY_PROJECT,
+                "arguments": { "provider": "vercel" }
+            }),
+        )
+        .await
+        .expect("allowlisted tool returns an outcome");
+        let content = result["content"].as_str().unwrap_or_default();
+        assert!(content.to_lowercase().contains("error"), "{content}");
     }
 
     /// Load: the registry can hold many live sessions at once, list them all,
