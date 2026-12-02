@@ -54,6 +54,25 @@ Getting this wrong is the most common reason a deploy reports success and the UR
 does not answer. The deploy checks the URL afterwards and tells you when that
 happens, rather than claiming success.
 
+### Secrets
+
+Never put a key in the source or a committed `.env` — the deploy sends the
+project's files, and `.env` files are deliberately excluded. Set it from the
+project root instead:
+
+```
+covexcode secrets set STRIPE_KEY
+```
+
+The value is read without echo, stored owner-only in
+`~/.covexcode/secrets.json`, and attached to the next `deploy_backend` call,
+which injects it into the server's environment. `covexcode secrets list` prints
+names only, and `covexcode secrets remove NAME` removes one. `PORT` and
+`DATABASE_URL` are set by the platform and cannot be overridden.
+
+This does not change the no-outbound-internet rule: a secret is not a network
+route.
+
 ### Dependencies are installed on the server
 
 From `package.json` or `requirements.txt` / `pyproject.toml`. `node_modules` and

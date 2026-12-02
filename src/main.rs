@@ -40,6 +40,7 @@ mod quota;
 mod read_policy;
 mod requests;
 mod rollback;
+mod secrets;
 mod session;
 mod session_client;
 mod shell;
@@ -103,6 +104,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Handle flags before touching the terminal, so `--version` works when
     // piped and `--upgrade` still runs even if the config file is broken.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+
+    // Secrets are managed before the TUI starts and never through the model:
+    // the value is read from the terminal, kept out of argv and out of the
+    // conversation, and stored owner-only.
+    if argv.first().map(String::as_str) == Some("secrets") {
+        if let Err(e) = run_secrets(&argv[1..]) {
+            eprintln!("\u{2717} {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let mut upgrade = false;
     let mut force = false;
     let mut plan = false;
@@ -110,7 +124,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut acp = false;
     let mut do_login = false;
     let mut do_logout = false;
-    for arg in std::env::args().skip(1) {
+    for arg in &argv {
         match arg.as_str() {
             "-V" | "--version" => {
                 println!("covexcode {VERSION}");
@@ -1112,6 +1126,12 @@ COMMANDS:
                        — the IDE reads the same file.
     logout           Clear the local account session (and promo proxy key if
                        pointed at llm.covexcode.com).
+    secrets          List, set or remove per-project environment secrets that
+                       deploy_backend attaches to the server. Values are read
+                       without echo and never printed:
+                         covexcode secrets set STRIPE_KEY
+                         covexcode secrets list
+                         covexcode secrets remove STRIPE_KEY
 
 CONFIG (environment overrides ~/.covexcode/config.toml):
     COVEXCODE_ENDPOINT  Base URL, e.g. https://llm.covexcode.com/v1
@@ -1362,6 +1382,99 @@ fn install_panic_hook(modes: TerminalModes) {
         let _ = restore_terminal(&modes);
         default_hook(info);
     }));
+}
+
+/// `covexcode secrets list|set NAME|remove NAME` — the only surface that reads
+/// or writes a secret value. The value comes from the terminal, never argv, so
+/// it stays out of shell history and `ps`; listing prints names only.
+fn run_secrets(args: &[String]) -> Result<(), String> {
+    let project =
+        std::env::current_dir().map_err(|e| format!("could not read the current directory: {e}"))?;
+    let command = args.first().map(String::as_str).unwrap_or("list");
+    match command {
+        "list" => {
+            let names = secrets::list(&project)?;
+            println!("Secrets for {}", project.display());
+            if names.is_empty() {
+                println!("  (none)");
+            } else {
+                for name in names {
+                    println!("  {name}");
+                }
+            }
+            Ok(())
+        }
+        "set" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| "usage: covexcode secrets set NAME".to_string())?;
+            secrets::validate_key(name)?;
+            let value = read_secret(&format!("Value for {name} (not echoed): "))?;
+            secrets::set(&project, name, &value)?;
+            println!("\u{2713} set {name}");
+            Ok(())
+        }
+        "remove" | "rm" | "unset" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| "usage: covexcode secrets remove NAME".to_string())?;
+            if secrets::remove(&project, name)? {
+                println!("\u{2713} removed {name}");
+            } else {
+                println!("No secret named {name}.");
+            }
+            Ok(())
+        }
+        "help" | "-h" | "--help" => {
+            println!("Usage: covexcode secrets <list|set NAME|remove NAME>");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown secrets command '{other}'\n\nUsage: covexcode secrets <list|set NAME|remove NAME>"
+        )),
+    }
+}
+
+/// Read a value without echoing it. Piped input is read as a line so this can
+/// be scripted; an interactive terminal gets raw mode and shows nothing.
+fn read_secret(prompt: &str) -> Result<String, String> {
+    use std::io::{IsTerminal, Read, Write};
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok();
+    if !std::io::stdin().is_terminal() {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("could not read the secret from stdin: {e}"))?;
+        return Ok(text.trim_end_matches(['\r', '\n']).to_string());
+    }
+    crossterm::terminal::enable_raw_mode()
+        .map_err(|e| format!("could not read the secret: {e}"))?;
+    let mut value = String::new();
+    let result = loop {
+        match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(key)) => match key.code {
+                crossterm::event::KeyCode::Enter => break Ok(()),
+                crossterm::event::KeyCode::Char('c')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    break Err("cancelled".to_string())
+                }
+                crossterm::event::KeyCode::Backspace => {
+                    value.pop();
+                }
+                crossterm::event::KeyCode::Char(c) => value.push(c),
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => break Err(format!("could not read the secret: {e}")),
+        }
+    };
+    let _ = crossterm::terminal::disable_raw_mode();
+    eprintln!();
+    result.map(|_| value)
 }
 
 #[cfg(test)]
