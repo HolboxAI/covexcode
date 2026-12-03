@@ -5321,6 +5321,17 @@ async fn execute_deploy_backend(
                  instead of listening on 0.0.0.0 and the port in PORT. Say this is unconfirmed \
                  rather than done, and check the URL before telling the user it works."
             };
+            let secrets_note = if deployed.secrets == 0 {
+                String::new()
+            } else {
+                format!(
+                    "{} environment secret{} from `covexcode secrets` {} set in the server's \
+                     environment.\n\n",
+                    deployed.secrets,
+                    if deployed.secrets == 1 { "" } else { "s" },
+                    if deployed.secrets == 1 { "is" } else { "are" },
+                )
+            };
             outcome(
                 &call.id,
                 // The URL leads, for the same reason it does when publishing:
@@ -5330,7 +5341,7 @@ async fn execute_deploy_backend(
                 format!(
                     "Backend URL: {}\n\n\
                      {confirmation}\n\n\
-                     It expires in {} hours, at the same time as the published frontend.\n\n\
+                     {secrets_note}It expires in {} hours, at the same time as the published frontend.\n\n\
                      The frontend should call this with a RELATIVE path -- fetch(\"/api/{}/...\") \
                      -- not the absolute URL. Same origin, so no CORS, and it keeps working if \
                      the domain ever changes.\n\n\

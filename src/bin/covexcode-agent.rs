@@ -71,6 +71,8 @@ mod read_policy;
 mod requests;
 #[path = "../rollback.rs"]
 mod rollback;
+#[path = "../secrets.rs"]
+mod secrets;
 #[path = "../session.rs"]
 mod session;
 #[path = "../shell.rs"]

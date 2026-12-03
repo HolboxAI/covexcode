@@ -47,6 +47,8 @@ mod auth;
 mod backend;
 #[path = "../compact.rs"]
 mod compact;
+#[path = "../secrets.rs"]
+mod secrets;
 #[path = "../config.rs"]
 mod config;
 #[path = "../contrast.rs"]

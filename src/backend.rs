@@ -70,6 +70,10 @@ pub struct Deployed {
     pub id: String,
     pub url: String,
     pub expires_in_hours: u32,
+    /// How many per-project environment secrets were attached to this deploy.
+    /// Names and values stay out of every result; the count is only used to
+    /// tell the user the server has them.
+    pub secrets: usize,
     /// Whether a request to the live URL came back healthy. Like
     /// `Published::verified`, this is a fact this code checked, not a claim
     /// relayed from the server.
@@ -534,14 +538,21 @@ pub async fn deploy(
         })
         .collect::<Result<_, String>>()?;
 
-    let body = serde_json::json!({
+    let env = crate::secrets::env_for(path)?;
+    let mut body_json = serde_json::json!({
         "id": id,
         "token": token_for(id),
         "runtime": profile.runtime.wire_name(),
         "entrypoint": entrypoint,
         "files": payload,
-    })
-    .to_string();
+    });
+    if !env.is_empty() {
+        // Values travel over HTTPS in the request body, never on the command
+        // line and never as files; the control plane injects them into the
+        // guest's environment at assembly time.
+        body_json["env"] = serde_json::json!(env);
+    }
+    let body = body_json.to_string();
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -587,6 +598,7 @@ pub async fn deploy(
             accepted.expires_in_hours
         },
         verified,
+        secrets: env.len(),
     })
 }
 

@@ -33,6 +33,7 @@ import * as gate from "../runtime/gate.mjs";
 import { reconcile, summarise } from "../runtime/reconcile.mjs";
 import { canFitAnother, describeCapacity } from "../runtime/capacity.mjs";
 import * as unpack from "../runtime/unpack.mjs";
+import { validateEnv } from "./env.mjs";
 
 const run = promisify(execFile);
 
@@ -244,7 +245,7 @@ async function writeSource(id, files) {
   return root;
 }
 
-async function deploy({ id, slot, runtime, entrypoint, source }) {
+async function deploy({ id, slot, runtime, entrypoint, source, env = {} }) {
   const mark = (state, reason) => {
     status.set(id, { state, reason, at: Date.now() });
     console.log(`${id}: ${state}${reason ? ` -- ${reason}` : ""}`);
@@ -254,13 +255,20 @@ async function deploy({ id, slot, runtime, entrypoint, source }) {
   const { stdout: url } = await sh(script("lifecycle", "database.sh"), ["provision", id, String(slot)]);
   const databaseUrl = url.trim();
 
+  const secretCount = Object.keys(env).length;
+  if (secretCount > 0) {
+    // Count only: a name is not a secret, but there is no reason to put even
+    // the names in the box's journal for a routine deploy.
+    console.log(`${id}: injecting ${secretCount} environment secret${secretCount === 1 ? "" : "s"}`);
+  }
+
   mark("assembling", "root filesystem");
   await sh(script("rootfs", "assemble.sh"), [id, runtime, source, ...entrypoint], {
     timeout: 600_000,
     // Passed in the environment rather than the argv, because argv is visible
     // in `ps` to every process on the box and this string contains the
-    // project's database password.
-    env: { BOXCODE_APP_ENV: JSON.stringify({ DATABASE_URL: databaseUrl }) },
+    // project's database password and its app secrets.
+    env: { BOXCODE_APP_ENV: JSON.stringify({ DATABASE_URL: databaseUrl, ...env }) },
   });
 
   mark("building", "installing dependencies");
@@ -288,6 +296,13 @@ async function acceptDeploy(body, address) {
   if (!Array.isArray(body.entrypoint) || body.entrypoint.length === 0) {
     return { status: 400, body: { error: "an entrypoint command is required" } };
   }
+
+  // Per-project secrets are injected by assemble.sh, which already quotes and
+  // validates every value it is given. Validate here too: the client is not
+  // the only thing that can POST, and a rejected name must not reach the
+  // guest's init.
+  const envCheck = validateEnv(body.env);
+  if (!envCheck.ok) return { status: 400, body: { error: envCheck.error } };
 
   // Checked here, on the server, because the client checking the same things
   // is UX -- it fails fast and says something useful -- and the client is not
@@ -365,7 +380,7 @@ async function acceptDeploy(body, address) {
   status.set(body.id, { state: "queued", reason: null, at: now });
 
   // Deliberately not awaited. The response goes back now; the client polls.
-  deploy({ id: body.id, slot, runtime, entrypoint: body.entrypoint, source })
+  deploy({ id: body.id, slot, runtime, entrypoint: body.entrypoint, source, env: envCheck.env })
     .catch((e) => {
       const detail = (e.stderr || e.message || "").toString().trim().split("\n").slice(-3).join(" ");
       status.set(body.id, { state: "failed", reason: detail || "the deploy failed", at: Date.now() });
