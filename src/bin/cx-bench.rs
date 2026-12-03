@@ -45,6 +45,8 @@ mod artifacts;
 mod auth;
 #[path = "../backend.rs"]
 mod backend;
+#[path = "../client_session.rs"]
+mod client_session;
 #[path = "../compact.rs"]
 mod compact;
 #[path = "../secrets.rs"]
