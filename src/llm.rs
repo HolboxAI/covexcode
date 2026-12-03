@@ -680,6 +680,11 @@ async fn run(
 
     let client = http_client()?;
 
+    // Best-effort: attach the site-issued session JWT when this is the promo
+    // proxy and the machine has a device login. An older site, a missing
+    // token, or an unreachable site falls back to key-only auth.
+    let client_session = crate::client_session::header_for(endpoint).await;
+
     let primary_url = chat_completions_url(endpoint);
     let legacy_url = legacy_proxy_url(&primary_url);
     let mut url = if PREFER_LEGACY_PROXY.load(Ordering::Relaxed) {
@@ -693,6 +698,9 @@ async fn run(
         let mut req = client.post(url).json(&request);
         if !api_key.is_empty() {
             req = req.bearer_auth(api_key);
+        }
+        if let Some(session) = client_session.as_deref() {
+            req = req.header(crate::client_session::HEADER, session);
         }
         req
     };

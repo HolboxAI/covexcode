@@ -8,6 +8,7 @@ mod artifacts;
 mod auth;
 mod backend;
 mod clipboard;
+mod client_session;
 mod compact;
 mod config;
 mod contrast;
