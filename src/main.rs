@@ -170,6 +170,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!();
         println!("Starting covexcode…");
         println!();
+        // The TUI needs a real terminal. When login is driven from an IDE
+        // task, a pipe, or any tool without a PTY, attempting it just flashes
+        // the alternate screen and exits; say what to do instead.
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            println!(
+                "Signed in. Open an interactive terminal and run `covexcode` to start the TUI."
+            );
+            return Ok(());
+        }
     }
     if do_logout {
         if let Err(e) = login::logout().await {
